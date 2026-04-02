@@ -1,0 +1,9 @@
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# エディタ・IDE（任意）
+.idea/
+*.swp
+*.swo
