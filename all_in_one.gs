@@ -19,6 +19,12 @@ const SHEET = {
   ATTEND: '参加履歴',
   COMPLETE: '修了管理',
   CONFIG: '設定',
+  /** コース別の単元定義（進捗・申請説明用） */
+  MODULE: '単元マスタ',
+  /** 受講者×単元の完了記録 */
+  MODULE_DONE: '単元完了',
+  /** スクリプト起因の追記のみ（改ざん耐性の補助） */
+  AUDIT: '監査ログ',
 };
 
 // ============================================================
@@ -83,6 +89,32 @@ const C_COMPLETE = {
   ISSUED: 9, // I 発行済みフラグ TRUE/FALSE
   CERT_URL: 10, // J 修了証Drive URL
   UPDATED_AT: 11, // K 最終更新日時
+  /** L TRUE の行は runDailyCompletion で数値・修了日を更新しない（確定） */
+  LOCKED: 12,
+  /** M 修了証メール送信日時（スクリプトが送信成功時に記録） */
+  CERT_MAIL_SENT_AT: 13,
+  /** N 理解度チェック等のメモ（任意・手入力または別運用） */
+  QUIZ_NOTE: 14,
+};
+
+/** 単元マスタ列 */
+const C_MOD = {
+  COURSE_ID: 1,
+  MODULE_ID: 2,
+  MODULE_NAME: 3,
+  EST_MIN: 4,
+  SORT: 5,
+};
+
+/** 単元完了列 */
+const C_MOD_DONE = {
+  LOG_ID: 1,
+  COURSE_ID: 2,
+  MODULE_ID: 3,
+  EMAIL: 4,
+  EMP_NO: 5,
+  DONE_AT: 6,
+  NOTE: 7,
 };
 
 // ============================================================
@@ -109,6 +141,8 @@ const CFG = {
   COMPLETE_NOTIFY_CC: 'COMPLETE_NOTIFY_CC', // 修了証送信CC（カンマ区切り）
   /** 任意。設定すると申請パッケージ用スプレッドシートをこのフォルダに移動する */
   EXPORT_FOLDER_ID: 'EXPORT_FOLDER_ID',
+  /** TRUE のとき、単元マスタに行があるコースは「全単元完了」がないと修了にしない */
+  REQUIRE_ALL_MODULES: 'REQUIRE_ALL_MODULES',
 };
 
 // ============================================================
@@ -153,6 +187,9 @@ function initSystem() {
   _setupMemberSheet(ss);
   _setupAttendSheet(ss);
   _setupCompleteSheet(ss);
+  _setupModuleMasterSheet(ss);
+  _setupModuleDoneSheet(ss);
+  _setupAuditSheet(ss);
   _removeDefaultSheet(ss);
 
   Logger.log('=== 初期化完了 ===');
@@ -181,6 +218,7 @@ function _setupConfigSheet(ss) {
     [CFG.LOG_FETCH_DELAY_HOURS, '24', 'Meetログが揃うまでの待機時間（時間）。通常24〜48。'],
     [CFG.COMPLETE_NOTIFY_CC, '', '修了証送信時のCC（カンマ区切り複数可、不要なら空欄）'],
     [CFG.EXPORT_FOLDER_ID, '', '任意。申請パッケージ出力スプレッドシートの保存先フォルダID（空欄＝マイドライブ直下）'],
+    [CFG.REQUIRE_ALL_MODULES, 'FALSE', 'TRUE のとき、単元マスタに定義があるコースは全単元の「単元完了」がないと修了にしない'],
   ];
 
   const dataRange = sheet.getRange(1, 1, configs.length, 3);
@@ -288,24 +326,224 @@ function _setupCompleteSheet(ss) {
   const sheet = _getOrCreateSheet(ss, SHEET.COMPLETE);
   if (_hasHeader(sheet)) return;
 
-  const headers = ['社員番号', '氏名', 'メールアドレス', 'コースID', 'コース名', '累計受講時間（分）', '修了必要時間（分）', '修了日', '発行済みフラグ', '修了証URL', '最終更新日時'];
+  const headers = [
+    '社員番号',
+    '氏名',
+    'メールアドレス',
+    'コースID',
+    'コース名',
+    '累計受講時間（分）',
+    '修了必要時間（分）',
+    '修了日',
+    '発行済みフラグ',
+    '修了証URL',
+    '最終更新日時',
+    '確定（自動更新停止）',
+    '修了証メール送信日時',
+    '理解度チェックメモ',
+  ];
   _setHeaders(sheet, headers, '#990000');
 
   sheet.getRange(2, C_COMPLETE.TOTAL_MIN, 1000, 1).setNumberFormat('0"分"');
   sheet.getRange(2, C_COMPLETE.REQ_MIN, 1000, 1).setNumberFormat('0"分"');
   sheet.getRange(2, C_COMPLETE.COMPLETE_DATE, 1000, 1).setNumberFormat('yyyy/MM/dd');
   sheet.getRange(2, C_COMPLETE.UPDATED_AT, 1000, 1).setNumberFormat('yyyy/MM/dd HH:mm');
+  sheet.getRange(2, C_COMPLETE.CERT_MAIL_SENT_AT, 1000, 1).setNumberFormat('yyyy/MM/dd HH:mm');
   sheet.getRange(2, C_COMPLETE.ISSUED, 1000, 1).insertCheckboxes();
+  sheet.getRange(2, C_COMPLETE.LOCKED, 1000, 1).insertCheckboxes();
+
+  sheet.getRange(1, C_COMPLETE.LOCKED).setNote('チェックすると、この行は自動集計で上書きされません（申請確定後など）。');
+  sheet.getRange(1, C_COMPLETE.QUIZ_NOTE).setNote('例：理解度テスト 80点・2025/04/01 など。運用に合わせて手入力。');
 
   const rules = [
-    SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied('=AND($F2>=$G2,$I2=TRUE)').setBackground('#d9ead3').setRanges([sheet.getRange('A2:K1001')]).build(),
-    SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied('=AND($F2>=$G2,$I2=FALSE)').setBackground('#fff2cc').setRanges([sheet.getRange('A2:K1001')]).build(),
+    SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied('=AND($F2>=$G2,$I2=TRUE)').setBackground('#d9ead3').setRanges([sheet.getRange('A2:N1001')]).build(),
+    SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied('=AND($F2>=$G2,$I2=FALSE)').setBackground('#fff2cc').setRanges([sheet.getRange('A2:N1001')]).build(),
   ];
   sheet.setConditionalFormatRules(rules);
 
-  _setColumnWidths(sheet, [100, 130, 220, 140, 180, 120, 120, 100, 90, 280, 130]);
+  _setColumnWidths(sheet, [100, 130, 220, 140, 180, 120, 120, 100, 90, 240, 130, 100, 150, 160]);
   sheet.setFrozenRows(1);
   Logger.log(`✅ ${SHEET.COMPLETE} 設定完了`);
+}
+
+function _setupModuleMasterSheet(ss) {
+  const sheet = _getOrCreateSheet(ss, SHEET.MODULE);
+  if (_hasHeader(sheet)) return;
+
+  const headers = ['コースID', '単元ID', '単元名', '想定所要（分）', '表示順'];
+  _setHeaders(sheet, headers, '#674ea7');
+  sheet.getRange(2, C_MOD.EST_MIN, 1000, 1).setNumberFormat('0"分"');
+  sheet.getRange(2, C_MOD.SORT, 1000, 1).setNumberFormat('0');
+  sheet.getRange(1, C_MOD.COURSE_ID).setNote('このコースに紐づく単元。行が無いコースは単元要件なしとみなします。');
+  _setColumnWidths(sheet, [140, 100, 260, 100, 70]);
+  sheet.setFrozenRows(1);
+  Logger.log(`✅ ${SHEET.MODULE} 設定完了`);
+}
+
+function _setupModuleDoneSheet(ss) {
+  const sheet = _getOrCreateSheet(ss, SHEET.MODULE_DONE);
+  if (_hasHeader(sheet)) return;
+
+  const headers = ['ログID', 'コースID', '単元ID', 'メールアドレス', '社員番号', '完了日時', '備考'];
+  _setHeaders(sheet, headers, '#351c75');
+  sheet.getRange(2, C_MOD_DONE.DONE_AT, 1000, 1).setNumberFormat('yyyy/MM/dd HH:mm');
+  sheet.getRange(1, C_MOD_DONE.LOG_ID).setNote('重複防止用。例: コースID_単元ID_メールの小文字_完了日時ms');
+  _setColumnWidths(sheet, [220, 120, 80, 220, 100, 140, 160]);
+  sheet.setFrozenRows(1);
+  Logger.log(`✅ ${SHEET.MODULE_DONE} 設定完了`);
+}
+
+function _setupAuditSheet(ss) {
+  const sheet = _getOrCreateSheet(ss, SHEET.AUDIT);
+  if (_hasHeader(sheet)) return;
+
+  const headers = ['発生日時', '実行者', 'アクション', '詳細', '対象シート', '行・補足'];
+  _setHeaders(sheet, headers, '#666666');
+  sheet.getRange(2, 1, 1000, 1).setNumberFormat('yyyy/MM/dd HH:mm:ss');
+  _setColumnWidths(sheet, [150, 200, 160, 420, 130, 160]);
+  sheet.setFrozenRows(1);
+  Logger.log(`✅ ${SHEET.AUDIT} 設定完了`);
+}
+
+/**
+ * 監査ログシートを用意する（未作成なら作成）
+ */
+function _ensureAuditSheet(ss) {
+  let sheet = ss.getSheetByName(SHEET.AUDIT);
+  if (!sheet) sheet = ss.insertSheet(SHEET.AUDIT);
+  if (!_hasHeader(sheet)) {
+    const headers = ['発生日時', '実行者', 'アクション', '詳細', '対象シート', '行・補足'];
+    _setHeaders(sheet, headers, '#666666');
+    sheet.getRange(2, 1, 1000, 1).setNumberFormat('yyyy/MM/dd HH:mm:ss');
+    _setColumnWidths(sheet, [150, 200, 160, 420, 130, 160]);
+  }
+  return sheet;
+}
+
+/**
+ * スクリプトから追記する監査ログ（手動編集は別途シート履歴で管理）
+ */
+function _appendAuditLog(ss, action, detail, targetSheet, rowHint) {
+  try {
+    const sh = _ensureAuditSheet(ss);
+    let actor = 'system';
+    try {
+      const u = Session.getActiveUser().getEmail();
+      if (u) actor = u;
+    } catch (e) {
+      /* トリガー・権限なし実行 */
+    }
+    sh.appendRow([new Date(), actor, String(action), String(detail), targetSheet || '', rowHint || '']);
+  } catch (e) {
+    Logger.log(`監査ログ失敗: ${e.message}`);
+  }
+}
+
+function _requireAllModulesEnabled(ss) {
+  const v = _getConfigValueOptional(ss, CFG.REQUIRE_ALL_MODULES).toUpperCase();
+  return v === 'TRUE' || v === '1' || v === 'はい';
+}
+
+function _getModuleIdsForCourse(ss, courseId) {
+  const sheet = ss.getSheetByName(SHEET.MODULE);
+  if (!sheet || sheet.getLastRow() < 2) return [];
+  const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, C_MOD.SORT).getValues();
+  const ids = [];
+  rows.forEach(row => {
+    const cid = String(row[C_MOD.COURSE_ID - 1]).trim();
+    if (cid !== courseId) return;
+    const mid = String(row[C_MOD.MODULE_ID - 1]).trim();
+    if (mid) ids.push(mid);
+  });
+  return ids;
+}
+
+function _getCompletedModuleIdsForUser(ss, courseId, emailLower) {
+  const sheet = ss.getSheetByName(SHEET.MODULE_DONE);
+  if (!sheet || sheet.getLastRow() < 2) return [];
+  const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, C_MOD_DONE.NOTE).getValues();
+  const done = new Set();
+  rows.forEach(row => {
+    const cid = String(row[C_MOD_DONE.COURSE_ID - 1]).trim();
+    const em = String(row[C_MOD_DONE.EMAIL - 1]).trim().toLowerCase();
+    if (cid !== courseId || em !== emailLower) return;
+    const mid = String(row[C_MOD_DONE.MODULE_ID - 1]).trim();
+    if (mid) done.add(mid);
+  });
+  return done;
+}
+
+/**
+ * REQUIRE_ALL_MODULES が有効かつ単元定義があるときだけ、全単元完了を要請する。
+ */
+function _allRequiredModulesCompleted(ss, courseId, email) {
+  if (!_requireAllModulesEnabled(ss)) return true;
+  const required = _getModuleIdsForCourse(ss, courseId);
+  if (required.length === 0) return true;
+  const done = _getCompletedModuleIdsForUser(ss, courseId, email.trim().toLowerCase());
+  return required.every(id => done.has(id));
+}
+
+/**
+ * 既存「修了管理」に L〜N 列（確定・メール送信日時・理解度メモ）を追加する
+ */
+function upgradeCompleteManagementColumns() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(SHEET.COMPLETE);
+  if (!sheet) {
+    try {
+      SpreadsheetApp.getUi().alert('修了管理シートがありません。');
+    } catch (e) {
+      Logger.log('修了管理シートがありません。');
+    }
+    return;
+  }
+
+  const l1 = sheet.getRange(1, C_COMPLETE.LOCKED).getValue();
+  if (!l1 || String(l1).trim() === '') {
+    sheet.getRange(1, C_COMPLETE.LOCKED, 1, C_COMPLETE.QUIZ_NOTE).setValues([['確定（自動更新停止）', '修了証メール送信日時', '理解度チェックメモ']]);
+    sheet
+      .getRange(1, C_COMPLETE.LOCKED, 1, C_COMPLETE.QUIZ_NOTE)
+      .setBackground('#990000')
+      .setFontColor('#ffffff')
+      .setFontWeight('bold')
+      .setHorizontalAlignment('center');
+  }
+
+  sheet.getRange(2, C_COMPLETE.CERT_MAIL_SENT_AT, 1000, 1).setNumberFormat('yyyy/MM/dd HH:mm');
+  sheet.getRange(2, C_COMPLETE.LOCKED, 1000, 1).insertCheckboxes();
+  sheet.getRange(1, C_COMPLETE.LOCKED).setNote('チェックすると、この行は自動集計で上書きされません（申請確定後など）。');
+  sheet.getRange(1, C_COMPLETE.QUIZ_NOTE).setNote('例：理解度テスト 80点・2025/04/01 など。');
+
+  const rules = [
+    SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied('=AND($F2>=$G2,$I2=TRUE)').setBackground('#d9ead3').setRanges([sheet.getRange('A2:N1001')]).build(),
+    SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied('=AND($F2>=$G2,$I2=FALSE)').setBackground('#fff2cc').setRanges([sheet.getRange('A2:N1001')]).build(),
+  ];
+  sheet.setConditionalFormatRules(rules);
+
+  const msg = '修了管理の L〜N 列を確認しました。';
+  try {
+    SpreadsheetApp.getUi().alert(msg);
+  } catch (e) {
+    Logger.log(msg);
+  }
+}
+
+/**
+ * 単元・監査ログ・修了管理拡張をまとめて用意する（既存ブック向け）
+ */
+function upgradeEnhancementSheets() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  _setupModuleMasterSheet(ss);
+  _setupModuleDoneSheet(ss);
+  _setupAuditSheet(ss);
+  upgradeCompleteManagementColumns();
+  const msg = '単元マスタ・単元完了・監査ログ・修了管理(L〜N)を用意しました。設定に REQUIRE_ALL_MODULES を追加する場合は手動で行を足してください。';
+  try {
+    SpreadsheetApp.getUi().alert(msg);
+  } catch (e) {
+    Logger.log(msg);
+  }
 }
 
 function _getOrCreateSheet(ss, name) {
@@ -482,6 +720,7 @@ function fetchAllPendingMeetLogs() {
   const delayHours = Number(getConfig(CFG.LOG_FETCH_DELAY_HOURS)) || 24;
   const now = new Date();
 
+  _appendAuditLog(ss, 'Meetログ取得開始', `待機時間 ${delayHours}h`, SHEET.COURSE, '');
   Logger.log(`=== Meetログ取得開始 (待機時間: ${delayHours}h) ===`);
 
   const courseData = _getPendingCourses(courseSheet, delayHours, now);
@@ -494,9 +733,11 @@ function fetchAllPendingMeetLogs() {
       Logger.log(`ERROR [${course.id}]: ${e.message}`);
       _setCourseLogStatus(courseSheet, course.rowIndex, LOG_STATUS.ERROR, now);
       notifyAdmin(`[eラーニング] Meetログ取得エラー: ${course.name}`, `コースID: ${course.id}\nコース名: ${course.name}\nエラー: ${e.message}\n\nスタック:\n${e.stack}`);
+      _appendAuditLog(ss, 'Meetログ取得エラー', `${course.id}: ${e.message}`, SHEET.COURSE, String(course.rowIndex));
     }
   });
 
+  _appendAuditLog(ss, 'Meetログ取得完了', `評価対象コース数: ${courseData.length}`, SHEET.ATTEND, '');
   Logger.log('=== Meetログ取得完了 ===');
 }
 
@@ -532,6 +773,7 @@ function _fetchAndSaveLogsForCourse(ss, courseSheet, course) {
   if (newRows.length > 0) {
     attendSheet.getRange(attendSheet.getLastRow() + 1, 1, newRows.length, newRows[0].length).setValues(newRows);
     Logger.log(`  ${newRows.length}行 追記`);
+    _appendAuditLog(ss, '参加履歴追記', `コース ${course.id} に ${newRows.length} 行`, SHEET.ATTEND, `コース行 ${course.rowIndex}`);
   }
 
   _setCourseLogStatus(courseSheet, course.rowIndex, LOG_STATUS.FETCHED, new Date());
@@ -714,9 +956,12 @@ function runDailyCompletion() {
       return;
     }
 
+    _appendAuditLog(ss, '修了判定開始', `受講者 ${members.length} / コース ${courses.length}`, SHEET.COMPLETE, '');
+
     const timeMap = _buildTimeMap(attendLogs);
     const newlyCompleted = [];
     const completeSheet = ss.getSheetByName(SHEET.COMPLETE);
+    const modRequired = _requireAllModulesEnabled(ss);
 
     members.forEach(member => {
       courses.forEach(course => {
@@ -725,20 +970,44 @@ function runDailyCompletion() {
         const reqMin = course.reqMin;
         const mapKey = `${member.empNo}_${course.id}`;
         const existing = completeMap[mapKey];
+        const modulesOk = _allRequiredModulesCompleted(ss, course.id, member.email);
+        const timeOk = totalMin >= reqMin;
+        const eligible = timeOk && modulesOk;
 
         if (!existing) {
-          const completeDate = totalMin >= reqMin ? new Date() : '';
+          const completeDate = eligible ? new Date() : '';
           const issued = false;
-          const row = [member.empNo, member.name, member.email, course.id, course.name, totalMin, reqMin, completeDate, issued, '', new Date()];
+          const row = [
+            member.empNo,
+            member.name,
+            member.email,
+            course.id,
+            course.name,
+            totalMin,
+            reqMin,
+            completeDate,
+            issued,
+            '',
+            new Date(),
+            false,
+            '',
+            '',
+          ];
           completeSheet.appendRow(row);
           const newRowIndex = completeSheet.getLastRow();
-          if (totalMin >= reqMin) {
+          if (eligible) {
             newlyCompleted.push({ member, course, completeDate, rowIndex: newRowIndex });
             Logger.log(`🎓 初回修了: ${member.name} / ${course.name} (${totalMin}分)`);
+          } else if (timeOk && modRequired && !modulesOk) {
+            Logger.log(`⏳ 時間充足・単元未完了: ${member.name} / ${course.name} (${totalMin}分)`);
           }
         } else {
+          if (existing.locked) {
+            return;
+          }
+
           const wasComplete = existing.completeDate !== '';
-          const nowComplete = totalMin >= reqMin;
+          const nowComplete = eligible;
           completeSheet.getRange(existing.rowIndex, C_COMPLETE.TOTAL_MIN).setValue(totalMin);
           completeSheet.getRange(existing.rowIndex, C_COMPLETE.UPDATED_AT).setValue(new Date());
 
@@ -747,6 +1016,8 @@ function runDailyCompletion() {
             completeSheet.getRange(existing.rowIndex, C_COMPLETE.COMPLETE_DATE).setValue(completeDate);
             newlyCompleted.push({ member, course, completeDate, rowIndex: existing.rowIndex });
             Logger.log(`🎓 修了達成: ${member.name} / ${course.name} (${totalMin}分 / 必要: ${reqMin}分)`);
+          } else if (!wasComplete && timeOk && modRequired && !modulesOk) {
+            Logger.log(`⏳ 時間充足・単元未完了: ${member.name} / ${course.name}`);
           }
         }
       });
@@ -756,6 +1027,7 @@ function runDailyCompletion() {
     if (newlyCompleted.length > 0) {
       issueCertificatesForList(newlyCompleted);
     }
+    _appendAuditLog(ss, '修了判定完了', `新規修了 ${newlyCompleted.length} 件`, SHEET.COMPLETE, '');
     Logger.log('=== 修了判定完了 ===');
   } finally {
     lock.releaseLock();
@@ -815,7 +1087,7 @@ function _getCompleteMap(ss) {
   const sheet = ss.getSheetByName(SHEET.COMPLETE);
   const lastRow = sheet.getLastRow();
   if (lastRow < 2) return {};
-  const rows = sheet.getRange(2, 1, lastRow - 1, 11).getValues();
+  const rows = sheet.getRange(2, 1, lastRow - 1, C_COMPLETE.QUIZ_NOTE).getValues();
   const map = {};
 
   rows.forEach((row, i) => {
@@ -827,6 +1099,7 @@ function _getCompleteMap(ss) {
       totalMin: Number(row[C_COMPLETE.TOTAL_MIN - 1]) || 0,
       completeDate: row[C_COMPLETE.COMPLETE_DATE - 1],
       issued: row[C_COMPLETE.ISSUED - 1] === true,
+      locked: row[C_COMPLETE.LOCKED - 1] === true,
     };
   });
   return map;
@@ -869,7 +1142,7 @@ function reissueUnissuedCertificates() {
     return;
   }
 
-  const rows = sheet.getRange(2, 1, lastRow - 1, 11).getValues();
+  const rows = sheet.getRange(2, 1, lastRow - 1, C_COMPLETE.QUIZ_NOTE).getValues();
   const targets = [];
   rows.forEach((row, i) => {
     const issued = row[C_COMPLETE.ISSUED - 1];
@@ -905,6 +1178,7 @@ function _issueSingleCertificate(member, course, completeDate, rowIndex) {
     sheet.getRange(rowIndex, C_COMPLETE.ISSUED).setValue(true);
     sheet.getRange(rowIndex, C_COMPLETE.CERT_URL).setValue(pdfFile.getUrl());
     sheet.getRange(rowIndex, C_COMPLETE.UPDATED_AT).setValue(new Date());
+    sheet.getRange(rowIndex, C_COMPLETE.CERT_MAIL_SENT_AT).setValue(new Date());
   }
   Logger.log(`  ✅ 発行完了: ${member.name} / ${course.name} → ${pdfFile.getUrl()}`);
 }
@@ -1126,6 +1400,9 @@ function checkCourseStdMinVsReqMin() {
 function exportApplicationPackageToNewSpreadsheet(optAttendFrom, optAttendTo, optCompleteFrom, optCompleteTo) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   upgradeCourseMasterColumns();
+  _setupModuleMasterSheet(ss);
+  _setupModuleDoneSheet(ss);
+  _ensureAuditSheet(ss);
 
   const name = `申請用_LMS情報_${Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyyMMdd_HHmm')}`;
   const newSs = SpreadsheetApp.create(name);
@@ -1144,6 +1421,15 @@ function exportApplicationPackageToNewSpreadsheet(optAttendFrom, optAttendTo, op
   const completeDest = newSs.insertSheet('03_修了管理');
   _copyCompleteWithOptionalDateFilter(ss.getSheetByName(SHEET.COMPLETE), completeDest, optCompleteFrom, optCompleteTo);
 
+  const modDest = newSs.insertSheet('04_単元マスタ');
+  _copySheetBlock(ss.getSheetByName(SHEET.MODULE), modDest, C_MOD.SORT);
+
+  const modDoneDest = newSs.insertSheet('05_単元完了');
+  _copySheetBlock(ss.getSheetByName(SHEET.MODULE_DONE), modDoneDest, C_MOD_DONE.NOTE);
+
+  const auditDest = newSs.insertSheet('06_監査ログ');
+  _copySheetBlock(ss.getSheetByName(SHEET.AUDIT), auditDest, 6);
+
   newSs.setActiveSheet(meta);
   newSs.setSpreadsheetTimeZone(ss.getSpreadsheetTimeZone() || 'Asia/Tokyo');
 
@@ -1156,6 +1442,8 @@ function exportApplicationPackageToNewSpreadsheet(optAttendFrom, optAttendTo, op
       Logger.log(`EXPORT_FOLDER_ID 移動スキップ: ${e.message}`);
     }
   }
+
+  _appendAuditLog(ss, '申請パッケージ出力', `新規ブック: ${name}`, 'EXPORT', newSs.getUrl());
 
   const url = newSs.getUrl();
   const doneMsg = `申請用スプレッドシートを作成しました。\n\n${url}`;
@@ -1198,8 +1486,11 @@ function _fillExportMetaSheet(sheet, attendFrom, attendTo, completeFrom, complet
     ['参加履歴フィルタ（入室日時）', `${fmt(attendFrom)} 〜 ${fmt(attendTo)}`],
     ['修了管理フィルタ（修了日）', `${fmt(completeFrom)} 〜 ${fmt(completeTo)}`],
     ['', ''],
-    ['修了判定ルール（システム実装）', '同一コースID・同一メールアドレスの「参加時間（分）」を参加履歴から合算し、合計が「修了必要時間（分）」以上で修了。'],
+    ['修了判定（時間）', '同一コースID・同一メールの参加時間（分）を合算し、修了必要時間以上で時間要件を満たす。'],
+    ['修了判定（単元）', '設定 REQUIRE_ALL_MODULES が TRUE かつ単元マスタに当該コースの行がある場合、単元完了シートに全単元IDの完了行が必要。'],
+    ['確定行', '修了管理の「確定」チェックが入った行は自動集計で上書きしない。'],
     ['参加ログの取得元', 'Google Workspace 管理コンソールの Meet アクティビティ（call_ended 等）を Admin Reports API で取得。'],
+    ['追加シート', '04_単元マスタ / 05_単元完了 / 06_監査ログ（スクリプトが追記した処理履歴）。'],
     ['', ''],
     ['申請上の注意', '本書は社内LMS相当の記録の写し用です。助成金の最終適合は管轄労働局の判断によります。'],
   ];
@@ -1259,7 +1550,7 @@ function _copyCompleteWithOptionalDateFilter(srcSheet, destSheet, from, to) {
     return;
   }
   const lr = srcSheet.getLastRow();
-  const values = srcSheet.getRange(1, 1, lr, C_COMPLETE.UPDATED_AT).getValues();
+  const values = srcSheet.getRange(1, 1, lr, C_COMPLETE.QUIZ_NOTE).getValues();
   if (!from && !to) {
     destSheet.getRange(1, 1, values.length, values[0].length).setValues(values);
     destSheet.setFrozenRows(1);
@@ -1292,6 +1583,7 @@ function onOpen() {
     .createMenu('申請・エクスポート')
     .addItem('コースマスタ列を最新化（K〜M）', 'upgradeCourseMasterColumns')
     .addItem('標準学習時間と修了必要時間の整合チェック', 'checkCourseStdMinVsReqMin')
+    .addItem('拡張シート・修了管理(L〜N)を最新化', 'upgradeEnhancementSheets')
     .addSeparator()
     .addItem('申請パッケージを新規スプレッドシートに出力（全件）', 'exportApplicationPackageAll')
     .addToUi();
@@ -1455,6 +1747,7 @@ function seedDummyDataAllSheets() {
   _seedDummyConfig(configSheet);
   _seedDummyCourseRow(ss);
   _seedDummyMemberRow(ss);
+  _seedDummyModuleRows(ss);
   _seedDummyAttendRow(ss);
   _seedDummyCompleteRow(ss);
 
@@ -1477,6 +1770,8 @@ function _seedDummyConfig(sheet) {
     [CFG.CUSTOMER_ID]: 'C00dummy_customer_id_replace_me_000000',
     [CFG.LOG_FETCH_DELAY_HOURS]: '24',
     [CFG.COMPLETE_NOTIFY_CC]: '',
+    [CFG.REQUIRE_ALL_MODULES]: 'FALSE',
+    [CFG.EXPORT_FOLDER_ID]: '',
   };
   const data = sheet.getDataRange().getValues();
   for (let r = 1; r < data.length; r++) {
@@ -1522,6 +1817,17 @@ function _seedDummyMemberRow(ss) {
   ]]);
 }
 
+function _seedDummyModuleRows(ss) {
+  const master = ss.getSheetByName(SHEET.MODULE);
+  if (!master || master.getLastRow() < 1) return;
+  master.getRange(2, 1, 1, C_MOD.SORT).setValues([[DUMMY.COURSE_ID, 'U01', '第1単元（ダミー）', 30, 1]]);
+  const done = ss.getSheetByName(SHEET.MODULE_DONE);
+  if (!done || done.getLastRow() < 1) return;
+  const now = new Date();
+  const logId = `${DUMMY.COURSE_ID}_U01_${DUMMY.MEMBER_EMAIL.toLowerCase()}_${now.getTime()}`;
+  done.getRange(2, 1, 1, C_MOD_DONE.NOTE).setValues([[logId, DUMMY.COURSE_ID, 'U01', DUMMY.MEMBER_EMAIL, DUMMY.EMP_NO, now, 'ダミー完了']]);
+}
+
 function _seedDummyAttendRow(ss) {
   const sheet = ss.getSheetByName(SHEET.ATTEND);
   if (!sheet || sheet.getLastRow() < 1) return;
@@ -1547,7 +1853,7 @@ function _seedDummyCompleteRow(ss) {
   const sheet = ss.getSheetByName(SHEET.COMPLETE);
   if (!sheet || sheet.getLastRow() < 1) return;
   const now = new Date();
-  sheet.getRange(2, 1, 1, 11).setValues([[
+  sheet.getRange(2, 1, 1, C_COMPLETE.QUIZ_NOTE).setValues([[
     DUMMY.EMP_NO,
     DUMMY.MEMBER_NAME,
     DUMMY.MEMBER_EMAIL,
@@ -1559,6 +1865,9 @@ function _seedDummyCompleteRow(ss) {
     false,
     '',
     now,
+    false,
+    '',
+    '',
   ]]);
 }
 
